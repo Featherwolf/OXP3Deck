@@ -84,6 +84,8 @@ pub struct Tick {
     pub waited: Duration,
     /// How long the tick ran under it.
     pub ran: Duration,
+    /// Why WATCHDOG=1 did not go out (a full notify socket, say).
+    pub unpinged: Option<std::io::Error>,
 }
 
 pub struct Shared {
@@ -179,8 +181,8 @@ impl Shared {
     /// Any local user may read, and a read can be as slow as an embedded-controller transaction;
     /// without this gate a flood of readers fills the turnstile ahead of every write and of the
     /// provider's own emission.
-    /// That emission reads through the same getters and skips this gate (not the turnstile), so a
-    /// reply or the safety task's events never wait behind the readers.
+    /// That emission reads through the same getters and skips this gate (not the turnstile), so
+    /// the signals for a write or a safety tick never wait behind the readers.
     pub async fn read<T>(&self, f: impl FnOnce(&Hw) -> T) -> T {
         let _gate = match EMITTING.try_with(|_| ()) {
             Ok(()) => None,
@@ -214,9 +216,7 @@ impl Shared {
         }
         let start = Instant::now();
         let alive = hw.tick(start);
-        if alive {
-            crate::notify::notify("WATCHDOG=1");
-        }
+        let unpinged = if alive { crate::notify::watchdog().err() } else { None };
         let events = std::mem::take(&mut hw.events);
         let end = Instant::now();
         drop(hw);
@@ -225,6 +225,7 @@ impl Shared {
             events,
             waited: start - asked,
             ran: end - start,
+            unpinged,
         })
     }
 
@@ -304,6 +305,9 @@ impl Shared {
         if !self.serving.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        // the names lock before reading what is wanted: emissions run concurrently, and one that
+        // read the state earlier must not release a name a later one has just claimed
+        let mut have = self.names.lock().await;
         let want: BTreeSet<&'static str> = {
             let hw = self.lock().await;
             REMOTES
@@ -312,7 +316,6 @@ impl Shared {
                 .map(|(_, n)| *n)
                 .collect()
         };
-        let mut have = self.names.lock().await;
         for n in want.difference(&have.clone()) {
             match conn
                 .request_name_with_flags(*n, zbus::fdo::RequestNameFlags::DoNotQueue.into())

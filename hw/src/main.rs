@@ -371,6 +371,7 @@ async fn serve(hw: Hw, device_id: &'static str, bus: Option<String>, timing: Tim
 fn safety_task(s: &Arc<dbus::Shared>, rt: &tokio::runtime::Handle, period: Duration) {
     let mut due = Instant::now();
     let mut slow = Slow::default();
+    let mut unpinged = Quiet::default();
     loop {
         let now = Instant::now();
         if due > now {
@@ -381,6 +382,11 @@ fn safety_task(s: &Arc<dbus::Shared>, rt: &tokio::runtime::Handle, period: Durat
             return;
         }
         due = (due + period).max(Instant::now());
+        if let Some(e) = &t.unpinged {
+            if let Some(more) = unpinged.due() {
+                eprintln!("oxp3-hwd: sd_notify WATCHDOG=1 dropped: {e}{}", Quiet::since(more));
+            }
+        }
         if !t.events.is_empty() {
             let s = s.clone();
             let events = t.events;
@@ -390,11 +396,38 @@ fn safety_task(s: &Arc<dbus::Shared>, rt: &tokio::runtime::Handle, period: Durat
     }
 }
 
-/// A journal line when a safety tick took more than half its period, at most one per 10 s.
+/// At most one journal line per 10 s for something that can happen every tick.
 #[derive(Default)]
-struct Slow {
+struct Quiet {
     last: Option<Instant>,
     more: u32,
+}
+
+impl Quiet {
+    /// Some(how many were held back since the last line) when a line may go out now.
+    fn due(&mut self) -> Option<u32> {
+        let now = Instant::now();
+        if self.last.is_some_and(|l| now - l < Duration::from_secs(10)) {
+            self.more += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.more))
+    }
+
+    fn since(more: u32) -> String {
+        if more > 0 {
+            format!(" ({more} more since the last line)")
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// A journal line when a safety tick took more than half its period.
+#[derive(Default)]
+struct Slow {
+    quiet: Quiet,
     worst: Duration,
 }
 
@@ -403,18 +436,11 @@ impl Slow {
         if waited + ran <= period / 2 {
             return;
         }
-        let now = Instant::now();
-        if self.last.is_some_and(|l| now - l < Duration::from_secs(10)) {
-            self.more += 1;
-            self.worst = self.worst.max(waited + ran);
-            return;
-        }
-        let since = if self.more > 0 {
-            format!(
-                " ({} more since the last line, the worst {} ms)",
-                self.more,
-                self.worst.as_millis()
-            )
+        self.worst = self.worst.max(waited + ran);
+        let Some(more) = self.quiet.due() else { return };
+        let worst = std::mem::take(&mut self.worst);
+        let since = if more > 0 {
+            format!(" ({more} more since the last line, the worst {} ms)", worst.as_millis())
         } else {
             String::new()
         };
@@ -423,9 +449,6 @@ impl Slow {
             waited.as_millis(),
             ran.as_millis()
         );
-        self.last = Some(now);
-        self.more = 0;
-        self.worst = Duration::ZERO;
     }
 }
 

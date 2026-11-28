@@ -8,6 +8,8 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::fake::MW;
@@ -221,41 +223,81 @@ async fn a_manual_fan_and_a_charging_pause_nobody_holds_are_reset_at_start() {
     );
 }
 
-/// The provider with $NOTIFY_SOCKET set, as the service manager starts it; the socket it pings.
-async fn watched() -> (Env, std::os::unix::net::UnixDatagram) {
-    let mut env = Env::new(|t| t.oxp3(true)).await;
-    let sock_path = env.bus.dir.join("notify");
-    let sock = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
-    std::fs::set_permissions(&sock_path, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-    let mut cmd = env.command();
-    cmd.env("NOTIFY_SOCKET", &sock_path);
-    env.start_with(cmd).await;
-    (env, sock)
+/// The provider's notify socket, as the service manager holds it.
+struct Notify {
+    path: std::path::PathBuf,
+    pings: Arc<Mutex<Vec<Instant>>>,
+    stop: Arc<AtomicBool>,
+    _sock: Arc<std::os::unix::net::UnixDatagram>,
 }
 
-/// WATCHDOG=1 pings for `span` from now, the ones already queued dropped: (count, the longest
-/// gap, the stretches before the first and after the last ping included).
-fn pings(sock: &std::os::unix::net::UnixDatagram, span: Duration) -> (usize, Duration) {
-    let mut buf = [0u8; 256];
-    sock.set_nonblocking(true).unwrap();
-    while sock.recv(&mut buf).is_ok() {}
-    sock.set_nonblocking(false).unwrap();
-    let start = Instant::now();
-    let mut last = start;
-    let mut worst = Duration::ZERO;
-    let mut n = 0;
-    while start.elapsed() < span {
-        if let Ok(k) = sock.recv(&mut buf) {
-            if &buf[..k] == b"WATCHDOG=1" {
-                let now = Instant::now();
-                worst = worst.max(now - last);
-                last = now;
-                n += 1;
-            }
+impl Notify {
+    /// The WATCHDOG=1 pings over the next `span`: (count, the longest gap, the stretches before
+    /// the first and after the last ping included).
+    async fn watch(&self, span: Duration) -> (usize, Duration) {
+        let start = Instant::now();
+        tokio::time::sleep(span).await;
+        let end = Instant::now();
+        let seen: Vec<Instant> = self
+            .pings
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|t| *t >= start && *t <= end)
+            .collect();
+        let mut last = start;
+        let mut worst = Duration::ZERO;
+        for t in &seen {
+            worst = worst.max(*t - last);
+            last = *t;
         }
+        (seen.len(), worst.max(end - last))
     }
-    (n, worst.max(start.elapsed() - (last - start)))
+}
+
+impl Drop for Notify {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The provider with $NOTIFY_SOCKET set, as the service manager starts it. With `drain`, a thread
+/// reads the socket all along, as systemd does, and keeps the time of each WATCHDOG=1; without
+/// it nobody reads the socket.
+async fn watched(drain: bool) -> (Env, Notify) {
+    let mut env = Env::new(|t| t.oxp3(true)).await;
+    let path = env.bus.dir.join("notify");
+    let sock = Arc::new(std::os::unix::net::UnixDatagram::bind(&path).unwrap());
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    let pings: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    if drain {
+        let (sock, pings, stop) = (sock.clone(), pings.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(k) = sock.recv(&mut buf) {
+                    if &buf[..k] == b"WATCHDOG=1" {
+                        pings.lock().unwrap().push(Instant::now());
+                    }
+                }
+            }
+        });
+    }
+    let mut cmd = env.command();
+    cmd.env("NOTIFY_SOCKET", &path);
+    env.start_with(cmd).await;
+    (
+        env,
+        Notify {
+            path,
+            pings,
+            stop,
+            _sock: sock,
+        },
+    )
 }
 
 /// Reads are open to every local user. A flood of them, each as slow as an embedded-controller
@@ -263,7 +305,7 @@ fn pings(sock: &std::os::unix::net::UnixDatagram, span: Duration) -> (usize, Dur
 /// behind a queue of readers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flood_of_open_reads_never_starves_the_safety_task() {
-    let (env, sock) = watched().await;
+    let (env, notify) = watched(true).await;
     // every EC read takes 20 ms
     std::fs::write(
         env.tree.path(".kernel/slow.json"),
@@ -297,7 +339,7 @@ async fn a_flood_of_open_reads_never_starves_the_safety_task() {
         }));
     }
     // the safety tick is 100 ms at the test's time scale: measure the gaps between pings
-    let (n, worst) = tokio::task::block_in_place(|| pings(&sock, 4 * S));
+    let (n, worst) = notify.watch(4 * S).await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for t in tasks {
         let _ = t.await;
@@ -318,7 +360,7 @@ async fn a_flood_of_open_reads_never_starves_the_safety_task() {
 /// goes back to auto within the safety tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stalled_bus_never_holds_the_fan_guard_or_the_watchdog() {
-    let (env, sock) = watched().await;
+    let (env, notify) = watched(true).await;
     let a = env.hold(Who::Session, json!([set_fan("quiet")]));
     assert!(ok(&a.results[0]), "{:?}\n{}", a.results, env.log());
     assert_eq!(fan(&env.tree), "1");
@@ -333,7 +375,7 @@ async fn a_stalled_bus_never_holds_the_fan_guard_or_the_watchdog() {
     env.tree.set_grant(&th, common::fake::Grant::No);
     let unavailable = log_has(&env, "chargeLimit unavailable", 3 * S).await;
     env.tree.set_temp(90_000);
-    let (n, worst) = tokio::task::block_in_place(|| pings(&sock, 2 * S));
+    let (n, worst) = notify.watch(2 * S).await;
     let fan_now = fan(&env.tree);
     env.bus.freeze(false);
     // a safety tick is 100 ms at the test's time scale
@@ -349,6 +391,48 @@ async fn a_stalled_bus_never_holds_the_fan_guard_or_the_watchdog() {
         env.log()
     );
     assert!(unavailable, "chargeLimit never went unavailable\n{}", env.log());
+    drop(a);
+}
+
+/// A service manager that stops reading its notify socket (the queue full) must not hold the
+/// safety task, nor through it the hardware lock: the ping is dropped, the fan guard keeps
+/// working and calls are still answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_notify_socket_never_holds_the_fan_guard_or_the_bus() {
+    let (env, notify) = watched(false).await;
+    let a = env.hold(Who::Session, json!([set_fan("quiet")]));
+    assert!(ok(&a.results[0]), "{:?}\n{}", a.results, env.log());
+    assert_eq!(fan(&env.tree), "1");
+    // fill the socket's queue, whatever net.unix.max_dgram_qlen is: one sender per datagram, so
+    // it is the receiver's queue that ends it, not a sender's buffer
+    let mut queued = 0;
+    loop {
+        let s = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        s.set_nonblocking(true).unwrap();
+        if s.send_to(b"FILL=1", &notify.path).is_err() {
+            break;
+        }
+        queued += 1;
+        assert!(queued < 100_000, "the notify socket never filled");
+    }
+    env.tree.set_temp(90_000);
+    // a safety tick is 100 ms at the test's time scale
+    let reverted = env.until(2 * S, |t| fan(t) == "2").await;
+    let asked = Instant::now();
+    let mode = env.prop(PATH, &format!("{IF}.FanMode1"), "FanMode").await;
+    let answered = asked.elapsed();
+    let dropped = log_has(&env, "sd_notify WATCHDOG=1 dropped", 2 * S).await;
+    drop(notify);
+    assert!(
+        reverted,
+        "with the notify socket full ({queued} queued) the fan stayed non-auto at 90 °C\n{}",
+        env.log()
+    );
+    assert!(
+        answered < S,
+        "FanMode took {answered:?} to answer with the notify socket full ({mode:?})"
+    );
+    assert!(dropped, "no dropped ping was logged\n{}", env.log());
     drop(a);
 }
 
