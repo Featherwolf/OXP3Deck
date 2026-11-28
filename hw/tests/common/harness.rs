@@ -212,6 +212,13 @@ impl Bus {
         Bus { child, address, dir }
     }
 
+    /// Stop (SIGSTOP) or continue (SIGCONT) the bus daemon: a stalled system bus.
+    pub fn freeze(&self, stopped: bool) {
+        let sig = if stopped { libc::SIGSTOP } else { libc::SIGCONT };
+        // SAFETY: the pid is our child's
+        unsafe { libc::kill(self.child.id() as i32, sig) };
+    }
+
     pub async fn conn(&self) -> zbus::Connection {
         zbus::connection::Builder::address(self.address.as_str())
             .unwrap()

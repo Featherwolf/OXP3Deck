@@ -221,19 +221,49 @@ async fn a_manual_fan_and_a_charging_pause_nobody_holds_are_reset_at_start() {
     );
 }
 
+/// The provider with $NOTIFY_SOCKET set, as the service manager starts it; the socket it pings.
+async fn watched() -> (Env, std::os::unix::net::UnixDatagram) {
+    let mut env = Env::new(|t| t.oxp3(true)).await;
+    let sock_path = env.bus.dir.join("notify");
+    let sock = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
+    std::fs::set_permissions(&sock_path, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    let mut cmd = env.command();
+    cmd.env("NOTIFY_SOCKET", &sock_path);
+    env.start_with(cmd).await;
+    (env, sock)
+}
+
+/// WATCHDOG=1 pings for `span` from now, the ones already queued dropped: (count, the longest
+/// gap, the stretches before the first and after the last ping included).
+fn pings(sock: &std::os::unix::net::UnixDatagram, span: Duration) -> (usize, Duration) {
+    let mut buf = [0u8; 256];
+    sock.set_nonblocking(true).unwrap();
+    while sock.recv(&mut buf).is_ok() {}
+    sock.set_nonblocking(false).unwrap();
+    let start = Instant::now();
+    let mut last = start;
+    let mut worst = Duration::ZERO;
+    let mut n = 0;
+    while start.elapsed() < span {
+        if let Ok(k) = sock.recv(&mut buf) {
+            if &buf[..k] == b"WATCHDOG=1" {
+                let now = Instant::now();
+                worst = worst.max(now - last);
+                last = now;
+                n += 1;
+            }
+        }
+    }
+    (n, worst.max(start.elapsed() - (last - start)))
+}
+
 /// Reads are open to every local user. A flood of them, each as slow as an embedded-controller
 /// transaction, must never hold the safety task (the fan guard and the only WATCHDOG=1 sender)
 /// behind a queue of readers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flood_of_open_reads_never_starves_the_safety_task() {
-    let mut env = Env::new(|t| t.oxp3(true)).await;
-    let sock_path = env.bus.dir.join("notify");
-    let sock = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
-    std::fs::set_permissions(&sock_path, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-    let mut cmd = env.command();
-    cmd.env("NOTIFY_SOCKET", &sock_path);
-    env.start_with(cmd).await;
+    let (env, sock) = watched().await;
     // every EC read takes 20 ms
     std::fs::write(
         env.tree.path(".kernel/slow.json"),
@@ -267,23 +297,7 @@ async fn a_flood_of_open_reads_never_starves_the_safety_task() {
         }));
     }
     // the safety tick is 100 ms at the test's time scale: measure the gaps between pings
-    let start = Instant::now();
-    let mut last = Instant::now();
-    let mut worst = Duration::ZERO;
-    let mut buf = [0u8; 256];
-    let mut n = 0;
-    while start.elapsed() < Duration::from_secs(4) {
-        if let Ok(k) = sock.recv(&mut buf) {
-            if &buf[..k] == b"WATCHDOG=1" {
-                let now = Instant::now();
-                if n > 0 {
-                    worst = worst.max(now - last);
-                }
-                last = now;
-                n += 1;
-            }
-        }
-    }
+    let (n, worst) = tokio::task::block_in_place(|| pings(&sock, 4 * S));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for t in tasks {
         let _ = t.await;
@@ -296,6 +310,46 @@ async fn a_flood_of_open_reads_never_starves_the_safety_task() {
         worst < Duration::from_millis(450),
         "the safety task waited {worst:?} behind readers ({n} pings)"
     );
+}
+
+/// The system bus can stall (a stopped or swamped dbus-daemon). The fan guard and the watchdog
+/// must not wait for it: with the bus daemon stopped just as a remote name has to be released
+/// (its knob went unavailable) and a fan held Quiet reaches 90 °C, the pings go on and the fan
+/// goes back to auto within the safety tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_bus_never_holds_the_fan_guard_or_the_watchdog() {
+    let (env, sock) = watched().await;
+    let a = env.hold(Who::Session, json!([set_fan("quiet")]));
+    assert!(ok(&a.results[0]), "{:?}\n{}", a.results, env.log());
+    assert_eq!(fan(&env.tree), "1");
+    assert!(env.has_owner(CHARGE_NAME).await, "{}", env.log());
+    env.bus.freeze(true);
+    // the charge threshold loses its grant: at the next rediscovery (every second at the test's
+    // time scale) chargeLimit goes unavailable, and releasing its remote name is a call to the
+    // stopped bus
+    let th = env
+        .tree
+        .path("sys/class/power_supply/BAT0/charge_control_end_threshold");
+    env.tree.set_grant(&th, common::fake::Grant::No);
+    let unavailable = log_has(&env, "chargeLimit unavailable", 3 * S).await;
+    env.tree.set_temp(90_000);
+    let (n, worst) = tokio::task::block_in_place(|| pings(&sock, 2 * S));
+    let fan_now = fan(&env.tree);
+    env.bus.freeze(false);
+    // a safety tick is 100 ms at the test's time scale
+    assert!(
+        n >= 10 && worst < Duration::from_millis(450),
+        "with the bus stopped: {n} watchdog pings in 2 s, the longest gap {worst:?}\n{}",
+        env.log()
+    );
+    assert_eq!(
+        fan_now,
+        "2",
+        "the fan stayed non-auto at 90 °C with the bus stopped\n{}",
+        env.log()
+    );
+    assert!(unavailable, "chargeLimit never went unavailable\n{}", env.log());
+    drop(a);
 }
 
 /// A paired or plugged peripheral brings its own power_supply (scope Device). It is never taken
