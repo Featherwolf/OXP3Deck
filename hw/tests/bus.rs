@@ -1134,3 +1134,19 @@ async fn gpu_remotes_and_the_auto_range() {
     assert_eq!(r[2]["value"], "power_saving");
     assert!(env.tree.writes().iter().all(|(p, _, _)| !p.contains("/gt1/")));
 }
+
+/// The tests run in parallel threads: the stand-in accounts, and so each private bus's policy,
+/// must come out the same whichever threads look them up at the same time.
+#[test]
+fn the_test_accounts_are_looked_up_thread_safely() {
+    let want = Users::detect();
+    let key = |u: &Users| (u.provider_name.clone(), u.provider, u.session, u.other);
+    let threads: Vec<_> = (0..16)
+        .map(|_| std::thread::spawn(|| (0..2000).map(|_| Users::detect()).collect::<Vec<_>>()))
+        .collect();
+    for t in threads {
+        for u in t.join().unwrap() {
+            assert_eq!(key(&u), key(&want));
+        }
+    }
+}
