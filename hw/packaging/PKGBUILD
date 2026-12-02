@@ -15,7 +15,7 @@ pkgrel=1
 # the source). A release sets it to the commit to ship, commits only that change and tags the new
 # commit hw-v$pkgver; .github/workflows/hw-release.yml checks the pair (../README.md, "Cutting a
 # release").
-_commit=b88f2298b65b187ec1920120c0c4ac305ff106a0
+_commit=6c421bfadcd384ba6c2fc5ce3fcbb818b6bb6fab
 pkgdesc="ONEXPLAYER 3 hardware helper: an unprivileged Bathysphere Hw1 provider and steamos-manager remote"
 arch=('x86_64')
 url="https://github.com/Featherwolf/OXP3Deck"
