@@ -3,8 +3,8 @@
 
 //! A hostile local user and a hardware-safety review, run against oxp3-hwd on the private bus:
 //! forged logind signals, a fan request racing sleep, kernel writes that do not take, register
-//! values outside the envelope, state another tool left behind, and a flood of open reads that
-//! must never starve the safety task (and so the watchdog).
+//! values outside the envelope, state another tool left behind, and a flood of open reads or a
+//! slow start that must never starve the safety task (and so the watchdog).
 
 mod common;
 
@@ -262,11 +262,9 @@ impl Drop for Notify {
     }
 }
 
-/// The provider with $NOTIFY_SOCKET set, as the service manager starts it. With `drain`, a thread
-/// reads the socket all along, as systemd does, and keeps the time of each WATCHDOG=1; without
-/// it nobody reads the socket.
-async fn watched(drain: bool) -> (Env, Notify) {
-    let mut env = Env::new(|t| t.oxp3(true)).await;
+/// The notify socket for a provider about to start in `env`. With `drain`, a thread reads it all
+/// along, as systemd does, and keeps the time of each WATCHDOG=1; without it nobody reads it.
+fn notify_socket(env: &Env, drain: bool) -> Notify {
     let path = env.bus.dir.join("notify");
     let sock = Arc::new(std::os::unix::net::UnixDatagram::bind(&path).unwrap());
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
@@ -286,18 +284,22 @@ async fn watched(drain: bool) -> (Env, Notify) {
             }
         });
     }
+    Notify {
+        path,
+        pings,
+        stop,
+        _sock: sock,
+    }
+}
+
+/// The provider with $NOTIFY_SOCKET set, as the service manager starts it (see `notify_socket`).
+async fn watched(drain: bool) -> (Env, Notify) {
+    let mut env = Env::new(|t| t.oxp3(true)).await;
+    let notify = notify_socket(&env, drain);
     let mut cmd = env.command();
-    cmd.env("NOTIFY_SOCKET", &path);
+    cmd.env("NOTIFY_SOCKET", &notify.path);
     env.start_with(cmd).await;
-    (
-        env,
-        Notify {
-            path,
-            pings,
-            stop,
-            _sock: sock,
-        },
-    )
+    (env, notify)
 }
 
 /// Reads are open to every local user. A flood of them, each as slow as an embedded-controller
@@ -394,6 +396,77 @@ async fn a_stalled_bus_never_holds_the_fan_guard_or_the_watchdog() {
     drop(a);
 }
 
+/// The unit is Type=dbus: the service manager arms WatchdogSec as soon as the main name appears,
+/// and from then on a caller can hold the fan. The start still waits on the bus after that (the
+/// co-writers' names, hhd's unit state from the service manager, the remote names), and a reply
+/// can be slow: a service manager busy with the boot, or a flood of callers queued in front of it.
+/// Neither the fan guard nor the watchdog may wait for that: the pings start with the main name,
+/// and a held fan at 90 °C goes back to auto while the start is still waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_service_manager_at_start_never_holds_the_fan_guard_or_the_watchdog() {
+    let mut env = Env::new(|t| t.oxp3(true)).await;
+    let systemd = ServiceManager::start(&env.bus).await;
+    let notify = notify_socket(&env, true);
+    let mut cmd = env.command();
+    cmd.env("NOTIFY_SOCKET", &notify.path);
+    env.daemon = Some(Daemon::spawn(cmd, &env.bus));
+    // what the service manager waits for: the main name, not the rest of the start
+    let deadline = Instant::now() + 15 * S;
+    while !env.has_owner(DEST).await {
+        assert!(
+            Instant::now() < deadline,
+            "oxp3-hwd did not take its name:\n{}",
+            env.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // the safety tick is 100 ms at the test's time scale: the gaps from the main name on
+    let (n, worst) = notify.watch(2 * S).await;
+    // a caller holds the fan meanwhile, then the package reaches 90 °C
+    let a = env.hold(Who::Session, json!([set_fan("quiet")]));
+    let held = fan(&env.tree);
+    env.tree.set_temp(90_000);
+    let reverted = env.until(2 * S, |t| fan(t) == "2").await;
+    // all of that while the start was held on the service manager's reply
+    let asked = systemd.asked();
+    let served = env.log().contains("oxp3-hwd: serving ");
+    systemd.answer();
+    env.daemon.as_mut().unwrap().ready(&env.conn).await;
+    assert!(
+        asked > 0 && !served,
+        "the start was not held on the service manager ({asked} calls, serving: {served})\n{}",
+        env.log()
+    );
+    assert!(
+        n >= 10 && worst < Duration::from_millis(450),
+        "with the service manager slow to answer at start: {n} watchdog pings in 2 s, the longest gap {worst:?}\n{}",
+        env.log()
+    );
+    assert!(ok(&a.results[0]), "{:?}\n{}", a.results, env.log());
+    assert_eq!(held, "1");
+    assert!(
+        reverted,
+        "the fan stayed non-auto at 90 °C while the start waited for the service manager\n{}",
+        env.log()
+    );
+    drop(a);
+}
+
+/// Fill a notify socket's queue, whatever net.unix.max_dgram_qlen is: one sender per datagram, so
+/// it is the receiver's queue that ends it, not a sender's buffer. The datagrams queued.
+fn fill(path: &std::path::Path) -> usize {
+    let mut queued = 0;
+    loop {
+        let s = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        s.set_nonblocking(true).unwrap();
+        if s.send_to(b"FILL=1", path).is_err() {
+            return queued;
+        }
+        queued += 1;
+        assert!(queued < 100_000, "the notify socket never filled");
+    }
+}
+
 /// A service manager that stops reading its notify socket (the queue full) must not hold the
 /// safety task, nor through it the hardware lock: the ping is dropped, the fan guard keeps
 /// working and calls are still answered.
@@ -403,18 +476,7 @@ async fn a_full_notify_socket_never_holds_the_fan_guard_or_the_bus() {
     let a = env.hold(Who::Session, json!([set_fan("quiet")]));
     assert!(ok(&a.results[0]), "{:?}\n{}", a.results, env.log());
     assert_eq!(fan(&env.tree), "1");
-    // fill the socket's queue, whatever net.unix.max_dgram_qlen is: one sender per datagram, so
-    // it is the receiver's queue that ends it, not a sender's buffer
-    let mut queued = 0;
-    loop {
-        let s = std::os::unix::net::UnixDatagram::unbound().unwrap();
-        s.set_nonblocking(true).unwrap();
-        if s.send_to(b"FILL=1", &notify.path).is_err() {
-            break;
-        }
-        queued += 1;
-        assert!(queued < 100_000, "the notify socket never filled");
-    }
+    let queued = fill(&notify.path);
     env.tree.set_temp(90_000);
     // a safety tick is 100 ms at the test's time scale
     let reverted = env.until(2 * S, |t| fan(t) == "2").await;
@@ -433,6 +495,51 @@ async fn a_full_notify_socket_never_holds_the_fan_guard_or_the_bus() {
         "FanMode took {answered:?} to answer with the notify socket full ({mode:?})"
     );
     assert!(dropped, "no dropped ping was logged\n{}", env.log());
+    drop(a);
+}
+
+/// The pings start with the main name, before the rest of the start, so a service manager that
+/// stops reading its notify socket can have the queue full before the start sends READY=1.
+/// READY=1 and STOPPING=1 are then dropped like a ping, never waited for: a send blocked at
+/// READY=1 would leave the provider without its SIGTERM handler (a stop would kill it before it
+/// restores the safe state), and one blocked at STOPPING=1 would hold the stop itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_notify_socket_never_holds_the_start_or_the_stop() {
+    let mut env = Env::new(|t| t.oxp3(true)).await;
+    let systemd = ServiceManager::start(&env.bus).await;
+    let notify = notify_socket(&env, false);
+    let mut cmd = env.command();
+    cmd.env("NOTIFY_SOCKET", &notify.path);
+    env.daemon = Some(Daemon::spawn(cmd, &env.bus));
+    // the start held on the service manager's reply; the queue full meanwhile
+    let deadline = Instant::now() + 15 * S;
+    while systemd.asked() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "oxp3-hwd never asked the service manager:\n{}",
+            env.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let queued = fill(&notify.path);
+    systemd.answer();
+    env.daemon.as_mut().unwrap().ready(&env.conn).await;
+    let ready_dropped = log_has(&env, "sd_notify READY=1", 2 * S).await;
+    let a = env.hold(Who::Session, json!([set_fan("quiet")]));
+    assert!(ok(&a.results[0]), "{:?}\n{}", a.results, env.log());
+    assert_eq!(fan(&env.tree), "1");
+    let d = env.daemon.as_mut().unwrap();
+    d.signal(libc::SIGTERM);
+    let st = d.wait_exit(5 * S);
+    drop(notify);
+    assert!(
+        ready_dropped,
+        "READY=1 into the full notify socket ({queued} queued) was neither sent nor dropped\n{}",
+        env.log()
+    );
+    let st = st.unwrap_or_else(|| panic!("no exit within 5 s of SIGTERM\n{}", env.log()));
+    assert!(st.success(), "{st}\n{}", env.log());
+    assert_eq!(fan(&env.tree), "2", "the stop did not restore the fan\n{}", env.log());
     drop(a);
 }
 

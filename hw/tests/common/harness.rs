@@ -203,13 +203,17 @@ impl Bus {
     <allow send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus.Introspectable"/>
     <allow send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus.Properties"/>
   </policy>
-  <!-- the test's fakes: logind and co-writers -->
+  <!-- the test's fakes: logind, co-writers and the service manager (which, as systemd's own
+       policy does, lets anyone call ListUnitsByPatterns) -->
   <policy context="default">
     <allow own="org.freedesktop.login1"/>
     <allow send_destination="org.freedesktop.login1"/>
     <allow own="org.freedesktop.UPower.PowerProfiles"/>
     <allow own="org.shadowblip.PowerStation"/>
     <allow own="org.freedesktop.thermald"/>
+    <allow own="org.freedesktop.systemd1"/>
+    <allow send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.systemd1.Manager"
+           send_member="ListUnitsByPatterns"/>
   </policy>
   <include>{}</include>
 </busconfig>
@@ -386,6 +390,77 @@ impl Logind {
             let mut b = [0u8; 1];
             matches!(f.read(&mut b), Ok(0))
         })
+    }
+}
+
+// ---- fake service manager ---------------------------------------------------------------------
+
+/// One unit in ListUnitsByPatterns' reply, a(ssssssouso).
+type Unit = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    OwnedObjectPath,
+    u32,
+    String,
+    OwnedObjectPath,
+);
+
+struct Units {
+    answer: tokio::sync::watch::Receiver<bool>,
+    asked: Arc<AtomicU64>,
+}
+
+#[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+impl Units {
+    /// No hhd unit is active, once the manager answers at all.
+    async fn list_units_by_patterns(&self, _states: Vec<String>, _patterns: Vec<String>) -> Vec<Unit> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let mut answer = self.answer.clone();
+        let _ = answer.wait_for(|a| *a).await;
+        vec![]
+    }
+}
+
+/// systemd's Manager as the provider asks it (hhd's unit state), slow to answer as a service
+/// manager busy with the boot is: every ListUnitsByPatterns waits until `answer`.
+pub struct ServiceManager {
+    pub conn: zbus::Connection,
+    answer: tokio::sync::watch::Sender<bool>,
+    asked: Arc<AtomicU64>,
+}
+
+impl ServiceManager {
+    pub async fn start(bus: &Bus) -> ServiceManager {
+        let (answer, rx) = tokio::sync::watch::channel(false);
+        let asked = Arc::new(AtomicU64::new(0));
+        let units = Units {
+            answer: rx,
+            asked: asked.clone(),
+        };
+        let conn = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .serve_at("/org/freedesktop/systemd1", units)
+            .unwrap()
+            .name("org.freedesktop.systemd1")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        ServiceManager { conn, answer, asked }
+    }
+
+    /// The ListUnitsByPatterns calls so far.
+    pub fn asked(&self) -> u64 {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    /// Answer the calls held so far and every later one at once.
+    pub fn answer(&self) {
+        let _ = self.answer.send(true);
     }
 }
 

@@ -103,7 +103,9 @@ pub struct Shared {
     /// Set before the provider restores the safe state and exits: the safety task ticks no more.
     stopping: AtomicBool,
     names: tokio::sync::Mutex<BTreeSet<&'static str>>,
-    /// Set once the main name is owned: no remote name is claimed before that.
+    /// Set by the start once the co-writers are known, after the main name: no remote name is
+    /// claimed before that (an emission before it, the safety task's included, leaves the names
+    /// to the start's own sync_names).
     pub serving: std::sync::atomic::AtomicBool,
     etc: PathBuf,
 }
