@@ -8,8 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use zbus::fdo;
@@ -53,14 +54,54 @@ tokio::task_local! {
     static EMITTING: ();
 }
 
+/// The hardware lock, as every user but the safety task takes it: through the turnstile, so at
+/// most one of them is ever queued on (or holds) the lock ahead of the safety task.
+pub struct HwGuard<'a> {
+    hw: tokio::sync::MutexGuard<'a, Hw>,
+    _turn: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl std::ops::Deref for HwGuard<'_> {
+    type Target = Hw;
+    fn deref(&self) -> &Hw {
+        &self.hw
+    }
+}
+
+impl std::ops::DerefMut for HwGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Hw {
+        &mut self.hw
+    }
+}
+
+/// One safety tick, as [`Shared::safety_tick`] ran it.
+pub struct Tick {
+    /// false: the kill switch is set (the provider stops).
+    pub alive: bool,
+    /// What the tick changed, for the runtime to emit.
+    pub events: Vec<Ev>,
+    /// How long the safety task waited for the hardware lock.
+    pub waited: Duration,
+    /// How long the tick ran under it.
+    pub ran: Duration,
+    /// Why WATCHDOG=1 did not go out (a full notify socket, say).
+    pub unpinged: Option<std::io::Error>,
+}
+
 pub struct Shared {
-    pub hw: tokio::sync::Mutex<Hw>,
+    /// Taken through [`Shared::lock`] (or [`Shared::read`] and [`Shared::run`]); only the safety
+    /// task takes it directly ([`Shared::safety_tick`]).
+    hw: tokio::sync::Mutex<Hw>,
     pub conn: std::sync::OnceLock<Connection>,
     gates: std::sync::Mutex<Gates>,
     gate_notify: tokio::sync::Notify,
     rate: std::sync::Mutex<SenderRate>,
     /// One open read at a time (see `read`).
     reads: tokio::sync::Semaphore,
+    /// One user of the hardware lock at a time besides the safety task (see `lock`).
+    turn: tokio::sync::Semaphore,
+    /// Set before the provider restores the safe state and exits: the safety task ticks no more.
+    stopping: AtomicBool,
     names: tokio::sync::Mutex<BTreeSet<&'static str>>,
     /// Set once the main name is owned: no remote name is claimed before that.
     pub serving: std::sync::atomic::AtomicBool,
@@ -77,6 +118,8 @@ impl Shared {
             gate_notify: tokio::sync::Notify::new(),
             rate: Default::default(),
             reads: tokio::sync::Semaphore::new(1),
+            turn: tokio::sync::Semaphore::new(1),
+            stopping: AtomicBool::new(false),
             names: Default::default(),
             serving: Default::default(),
             etc,
@@ -122,30 +165,73 @@ impl Shared {
         }
     }
 
-    /// Open reads (property getters, Describe): one at a time in front of the hardware lock.
+    /// The hardware lock for everything but the safety task: first the turnstile (one at a time,
+    /// in order), then the lock. The safety task queues on the lock itself, so whatever else
+    /// floods the provider (readers, writers, the emission of their changes), at most one
+    /// critical section is ahead of it. Never held across an await on the bus.
+    pub async fn lock(&self) -> HwGuard<'_> {
+        let turn = self.turn.acquire().await.expect("the turnstile is never closed");
+        HwGuard {
+            hw: self.hw.lock().await,
+            _turn: turn,
+        }
+    }
+
+    /// Open reads (property getters, Describe): one at a time in front of the turnstile.
     /// Any local user may read, and a read can be as slow as an embedded-controller transaction;
-    /// without this gate a flood of readers queues on the lock ahead of the safety task (the fan
-    /// guard and the only WATCHDOG=1 sender) and of every write.
-    /// The provider's own PropertiesChanged emission reads through the same getters and skips
-    /// the gate, so a reply or the safety task's events never wait behind the readers.
+    /// without this gate a flood of readers fills the turnstile ahead of every write and of the
+    /// provider's own emission.
+    /// That emission reads through the same getters and skips this gate (not the turnstile), so
+    /// the signals for a write or a safety tick never wait behind the readers.
     pub async fn read<T>(&self, f: impl FnOnce(&Hw) -> T) -> T {
-        let _turn = match EMITTING.try_with(|_| ()) {
+        let _gate = match EMITTING.try_with(|_| ()) {
             Ok(()) => None,
             Err(_) => Some(self.reads.acquire().await.expect("the read gate is never closed")),
         };
-        let hw = self.hw.lock().await;
+        let hw = self.lock().await;
         tokio::task::block_in_place(|| f(&hw))
     }
 
     /// Run `f` under the hardware lock, then emit what it changed.
     pub async fn run<T>(&self, f: impl FnOnce(&mut Hw) -> T) -> T {
         let (r, events) = {
-            let mut g = self.hw.lock().await;
+            let mut g = self.lock().await;
             let r = tokio::task::block_in_place(|| f(&mut g));
             (r, std::mem::take(&mut g.events))
         };
         self.emit(events).await;
         r
+    }
+
+    /// One tick of the safety task (the fan guard, AC and drift checks), from its own thread:
+    /// it blocks, so never call it from the runtime. WATCHDOG=1 goes out under the lock right
+    /// after the tick, so nothing after it (waking the tasks queued behind the lock, emitting
+    /// what the tick changed) can delay it, and a tick that hangs stops it. None once the provider
+    /// is stopping.
+    pub fn safety_tick(&self) -> Option<Tick> {
+        let asked = Instant::now();
+        let mut hw = self.hw.blocking_lock();
+        if self.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
+        let start = Instant::now();
+        let alive = hw.tick(start);
+        let unpinged = if alive { crate::notify::watchdog().err() } else { None };
+        let events = std::mem::take(&mut hw.events);
+        let end = Instant::now();
+        drop(hw);
+        Some(Tick {
+            alive,
+            events,
+            waited: start - asked,
+            ran: end - start,
+            unpinged,
+        })
+    }
+
+    /// The safety task ticks no more (the provider is about to restore the safe state).
+    pub fn stop_safety(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
     }
 
     /// Validate, wait for the knob's write slot (coalescing a burst), then write.
@@ -219,15 +305,17 @@ impl Shared {
         if !self.serving.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        // the names lock before reading what is wanted: emissions run concurrently, and one that
+        // read the state earlier must not release a name a later one has just claimed
+        let mut have = self.names.lock().await;
         let want: BTreeSet<&'static str> = {
-            let hw = self.hw.lock().await;
+            let hw = self.lock().await;
             REMOTES
                 .iter()
                 .filter(|(k, _)| hw.available(k))
                 .map(|(_, n)| *n)
                 .collect()
         };
-        let mut have = self.names.lock().await;
         for n in want.difference(&have.clone()) {
             match conn
                 .request_name_with_flags(*n, zbus::fdo::RequestNameFlags::DoNotQueue.into())
@@ -701,10 +789,10 @@ impl FanMode1 {
         let ctx = self.s.begin(&hdr).await?;
         self.s.run(|hw| hw.set_fan(&ctx, &mode, false)).await?;
         if mode != "auto" {
-            let have = self.s.hw.lock().await.fan_inhibitor.is_some();
+            let have = self.s.lock().await.fan_inhibitor.is_some();
             if !have {
                 let fd = take_inhibitor(self.s.conn()).await?;
-                let mut hw = self.s.hw.lock().await;
+                let mut hw = self.s.lock().await;
                 if hw.fan_inhibitor.is_none() {
                     hw.fan_inhibitor = Some(fd);
                 }
@@ -718,7 +806,7 @@ impl FanMode1 {
             .await;
         // whatever answered (an error, or a newer coalesced "auto"): no inhibitor while auto
         {
-            let mut hw = self.s.hw.lock().await;
+            let mut hw = self.s.lock().await;
             if hw.fan_mode() == "auto" {
                 hw.fan_inhibitor = None;
             }

@@ -8,21 +8,31 @@
 use std::os::unix::net::UnixDatagram;
 
 pub fn notify(state: &str) {
-    let Some(addr) = std::env::var_os("NOTIFY_SOCKET") else {
-        return;
-    };
-    let addr = addr.to_string_lossy().into_owned();
-    let Ok(sock) = UnixDatagram::unbound() else { return };
-    let r = if let Some(name) = addr.strip_prefix('@') {
-        use std::os::linux::net::SocketAddrExt;
-        match std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()) {
-            Ok(a) => sock.send_to_addr(state.as_bytes(), &a),
-            Err(e) => Err(e),
-        }
-    } else {
-        sock.send_to(state.as_bytes(), &addr)
-    };
-    if let Err(e) = r {
+    if let Err(e) = send(state, false) {
         eprintln!("oxp3-hwd: sd_notify {state}: {e}");
     }
+}
+
+/// WATCHDOG=1 without blocking. The safety task sends it under the hardware lock, so a service
+/// manager slow to read its socket must never hold the lock: a ping that would block is dropped
+/// (Err, for the caller to log once it has released the lock) and the next tick sends another.
+pub fn watchdog() -> std::io::Result<()> {
+    send("WATCHDOG=1", true)
+}
+
+fn send(state: &str, nonblocking: bool) -> std::io::Result<()> {
+    let Some(addr) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let addr = addr.to_string_lossy().into_owned();
+    let sock = UnixDatagram::unbound()?;
+    sock.set_nonblocking(nonblocking)?;
+    if let Some(name) = addr.strip_prefix('@') {
+        use std::os::linux::net::SocketAddrExt;
+        let a = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+        sock.send_to_addr(state.as_bytes(), &a)?;
+    } else {
+        sock.send_to(state.as_bytes(), &addr)?;
+    }
+    Ok(())
 }

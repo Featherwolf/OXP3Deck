@@ -35,7 +35,7 @@ pub const CHARGE_NAME: &str = "io.github.featherwolf.Bathysphere.Hw1.BatteryChar
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Account {
     pub uid: u32,
     pub gid: u32,
@@ -50,19 +50,44 @@ pub struct Users {
     pub other: Option<Account>,
 }
 
+/// A passwd entry through getpwnam_r or getpwuid_r. Tests run in parallel threads, and the plain
+/// getpwnam and getpwuid return static storage that another thread may be refilling: a test then
+/// reads another account's name and writes the bus policy for the wrong user.
+fn passwd(
+    get: impl Fn(*mut libc::passwd, *mut libc::c_char, usize, *mut *mut libc::passwd) -> libc::c_int,
+) -> Option<(String, Account)> {
+    let mut buf = vec![0 as libc::c_char; 4096];
+    loop {
+        // SAFETY: passwd is plain data; the _r call fills it and points its strings into buf
+        let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        match get(&mut pw, buf.as_mut_ptr(), buf.len(), &mut found) {
+            libc::ERANGE if buf.len() < 1 << 20 => {
+                let n = buf.len() * 2;
+                buf.resize(n, 0);
+            }
+            0 if !found.is_null() => {
+                // SAFETY: pw_name points into buf, NUL-terminated by the _r call
+                let name = unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }
+                    .to_string_lossy()
+                    .into_owned();
+                return Some((
+                    name,
+                    Account {
+                        uid: pw.pw_uid,
+                        gid: pw.pw_gid,
+                    },
+                ));
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn lookup(name: &str) -> Option<Account> {
     let c = std::ffi::CString::new(name).ok()?;
-    // SAFETY: getpwnam returns a pointer into static storage or null; read it at once.
-    unsafe {
-        let p = libc::getpwnam(c.as_ptr());
-        if p.is_null() {
-            return None;
-        }
-        Some(Account {
-            uid: (*p).pw_uid,
-            gid: (*p).pw_gid,
-        })
-    }
+    // SAFETY: every pointer is valid for the call, with buf's length
+    passwd(|pw, buf, len, found| unsafe { libc::getpwnam_r(c.as_ptr(), pw, buf, len, found) }).map(|(_, a)| a)
 }
 
 impl Users {
@@ -87,12 +112,9 @@ impl Users {
         }
         // SAFETY: plain getters
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        // SAFETY: getpwuid returns static storage or null
-        let name = unsafe {
-            let p = libc::getpwuid(uid);
-            assert!(!p.is_null(), "the test user needs a passwd entry");
-            std::ffi::CStr::from_ptr((*p).pw_name).to_string_lossy().into_owned()
-        };
+        // SAFETY: every pointer is valid for the call, with buf's length
+        let (name, _) = passwd(|pw, buf, len, found| unsafe { libc::getpwuid_r(uid, pw, buf, len, found) })
+            .expect("the test user needs a passwd entry");
         let me = Account { uid, gid };
         Users {
             multi: false,
@@ -210,6 +232,13 @@ impl Bus {
         let address = line.trim().to_string();
         assert!(address.starts_with("unix:abstract="), "dbus-daemon: {address:?}");
         Bus { child, address, dir }
+    }
+
+    /// Stop (SIGSTOP) or continue (SIGCONT) the bus daemon: a stalled system bus.
+    pub fn freeze(&self, stopped: bool) {
+        let sig = if stopped { libc::SIGSTOP } else { libc::SIGCONT };
+        // SAFETY: the pid is our child's
+        unsafe { libc::kill(self.child.id() as i32, sig) };
     }
 
     pub async fn conn(&self) -> zbus::Connection {

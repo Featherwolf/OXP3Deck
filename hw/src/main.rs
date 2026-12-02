@@ -21,7 +21,8 @@
 //! (where uid 0 is nobody outside), so a conformance suite can check the uid-0 caller rule.
 
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use oxp3_hw::hw::{self, Hw, Paths, Timing};
 use oxp3_hw::sysfs::Sys;
@@ -288,7 +289,7 @@ async fn serve(hw: Hw, device_id: &'static str, bus: Option<String>, timing: Tim
     shared.serving.store(true, std::sync::atomic::Ordering::SeqCst);
     shared.sync_names().await;
     {
-        let knobs = shared.hw.lock().await.knobs();
+        let knobs = shared.lock().await.knobs();
         eprintln!(
             "oxp3-hwd: serving {} on device {device_id}; knobs: {}",
             dbus::BUS_NAME,
@@ -310,21 +311,25 @@ async fn serve(hw: Hw, device_id: &'static str, bus: Option<String>, timing: Tim
             }
         })
     };
-    let safety = {
+    // the safety task runs on its own thread: it waits for nothing in the runtime (a free worker,
+    // a wakeup, the bus), only for the hardware lock, and every other user of that lock goes
+    // through the turnstile (dbus::Shared::lock)
+    let (ended, safety) = tokio::sync::oneshot::channel::<()>();
+    let started = {
         let s = shared.clone();
-        async move {
-            let mut iv = tokio::time::interval(timing.safety_tick());
-            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                iv.tick().await;
-                if !s.run(|hw| hw.tick(Instant::now())).await {
-                    return;
-                }
-                // only this task feeds the watchdog: a hang anywhere under the lock stops it
-                notify::notify("WATCHDOG=1");
-            }
-        }
+        let rt = tokio::runtime::Handle::current();
+        let period = timing.safety_tick();
+        std::thread::Builder::new()
+            .name("oxp3-hwd-safety".into())
+            .spawn(move || {
+                safety_task(&s, &rt, period);
+                let _ = ended.send(());
+            })
     };
+    if let Err(e) = started {
+        eprintln!("oxp3-hwd: cannot start the safety task: {e}");
+        return ExitCode::FAILURE;
+    }
     let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(s) => s,
         Err(e) => {
@@ -339,19 +344,112 @@ async fn serve(hw: Hw, device_id: &'static str, bus: Option<String>, timing: Tim
             return ExitCode::FAILURE;
         }
     };
-    let why = tokio::select! {
-        _ = term.recv() => "SIGTERM",
-        _ = int.recv() => "SIGINT",
-        _ = safety => "the kill switch /etc/oxp3-hw/disabled",
+    let (why, code) = tokio::select! {
+        _ = term.recv() => ("SIGTERM", ExitCode::SUCCESS),
+        _ = int.recv() => ("SIGINT", ExitCode::SUCCESS),
+        r = safety => match r {
+            Ok(()) => ("the kill switch /etc/oxp3-hw/disabled", ExitCode::SUCCESS),
+            // a panic on its thread (a release build aborts instead)
+            Err(_) => ("the safety task ended", ExitCode::FAILURE),
+        },
     };
     eprintln!("oxp3-hwd: stopping ({why}): restoring the safe state");
     notify::notify("STOPPING=1");
+    shared.stop_safety();
     shared.run(|hw| hw.stop()).await;
     shared.release_all_names().await;
     names.abort();
     sleep.abort();
     cow.abort();
-    ExitCode::SUCCESS
+    code
+}
+
+/// The safety task: a tick every `period` (the first at once; after a tick that ran late, the
+/// next a period after it), WATCHDOG=1 after each (dbus::Shared::safety_tick), then what the
+/// tick changed is handed to the runtime to emit. Returns at the kill switch or once the
+/// provider is stopping.
+fn safety_task(s: &Arc<dbus::Shared>, rt: &tokio::runtime::Handle, period: Duration) {
+    let mut due = Instant::now();
+    let mut slow = Slow::default();
+    let mut unpinged = Quiet::default();
+    loop {
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+        let Some(t) = s.safety_tick() else { return };
+        if !t.alive {
+            return;
+        }
+        due = (due + period).max(Instant::now());
+        if let Some(e) = &t.unpinged {
+            if let Some(more) = unpinged.due() {
+                eprintln!("oxp3-hwd: sd_notify WATCHDOG=1 dropped: {e}{}", Quiet::since(more));
+            }
+        }
+        if !t.events.is_empty() {
+            let s = s.clone();
+            let events = t.events;
+            rt.spawn(async move { s.emit(events).await });
+        }
+        slow.note(t.waited, t.ran, period);
+    }
+}
+
+/// At most one journal line per 10 s for something that can happen every tick.
+#[derive(Default)]
+struct Quiet {
+    last: Option<Instant>,
+    more: u32,
+}
+
+impl Quiet {
+    /// Some(how many were held back since the last line) when a line may go out now.
+    fn due(&mut self) -> Option<u32> {
+        let now = Instant::now();
+        if self.last.is_some_and(|l| now - l < Duration::from_secs(10)) {
+            self.more += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.more))
+    }
+
+    fn since(more: u32) -> String {
+        if more > 0 {
+            format!(" ({more} more since the last line)")
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// A journal line when a safety tick took more than half its period.
+#[derive(Default)]
+struct Slow {
+    quiet: Quiet,
+    worst: Duration,
+}
+
+impl Slow {
+    fn note(&mut self, waited: Duration, ran: Duration, period: Duration) {
+        if waited + ran <= period / 2 {
+            return;
+        }
+        self.worst = self.worst.max(waited + ran);
+        let Some(more) = self.quiet.due() else { return };
+        let worst = std::mem::take(&mut self.worst);
+        let since = if more > 0 {
+            format!(" ({more} more since the last line, the worst {} ms)", worst.as_millis())
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "oxp3-hwd: slow safety tick: {} ms for the hardware lock, {} ms under it{since}",
+            waited.as_millis(),
+            ran.as_millis()
+        );
+    }
 }
 
 /// ExecStopPost: the fan to auto and charge behaviour to auto, with the group grants only.
