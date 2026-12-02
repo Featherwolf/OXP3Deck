@@ -280,8 +280,35 @@ async fn serve(hw: Hw, device_id: &'static str, bus: Option<String>, timing: Tim
             return ExitCode::FAILURE;
         }
     }
+    // the safety task runs on its own thread: it waits for nothing in the runtime (a free worker,
+    // a wakeup, the bus), only for the hardware lock, and every other user of that lock goes
+    // through the turnstile (dbus::Shared::lock). It starts with the main name, before the rest
+    // of the start: the unit is Type=dbus, so the service manager arms WatchdogSec as soon as the
+    // name appears, and from then on a caller can hold the fan. The rest of the start waits on the
+    // bus (co-writer names, hhd's unit state from the service manager, the remote names), and a
+    // reply can take seconds: a service manager busy with the boot, or a flood of callers whose
+    // messages this connection reads before the reply. Neither the fan guard nor the pings may
+    // wait for that.
+    let (ended, safety) = tokio::sync::oneshot::channel::<()>();
+    let started = {
+        let s = shared.clone();
+        let rt = tokio::runtime::Handle::current();
+        let period = timing.safety_tick();
+        std::thread::Builder::new()
+            .name("oxp3-hwd-safety".into())
+            .spawn(move || {
+                safety_task(&s, &rt, period);
+                let _ = ended.send(());
+            })
+    };
+    if let Err(e) = started {
+        eprintln!("oxp3-hwd: cannot start the safety task: {e}");
+        return ExitCode::FAILURE;
+    }
     // only the one provider that owns the name writes: first a fan or charging pause nobody
-    // holds goes back to auto, then the persisted charge threshold is applied
+    // holds goes back to auto, then the persisted charge threshold is applied (a safety tick
+    // before them changes nothing they do: it guards and re-asserts only what callers or these
+    // steps made this provider hold, and its AC poll and rediscovery refresh what Hw::new read)
     shared.run(|hw| hw.reset_unheld()).await;
     shared.run(|hw| hw.apply_persisted()).await;
     // co-writers before any remote name, so none is claimed for a knob another daemon owns
@@ -311,25 +338,6 @@ async fn serve(hw: Hw, device_id: &'static str, bus: Option<String>, timing: Tim
             }
         })
     };
-    // the safety task runs on its own thread: it waits for nothing in the runtime (a free worker,
-    // a wakeup, the bus), only for the hardware lock, and every other user of that lock goes
-    // through the turnstile (dbus::Shared::lock)
-    let (ended, safety) = tokio::sync::oneshot::channel::<()>();
-    let started = {
-        let s = shared.clone();
-        let rt = tokio::runtime::Handle::current();
-        let period = timing.safety_tick();
-        std::thread::Builder::new()
-            .name("oxp3-hwd-safety".into())
-            .spawn(move || {
-                safety_task(&s, &rt, period);
-                let _ = ended.send(());
-            })
-    };
-    if let Err(e) = started {
-        eprintln!("oxp3-hwd: cannot start the safety task: {e}");
-        return ExitCode::FAILURE;
-    }
     let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(s) => s,
         Err(e) => {
