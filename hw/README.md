@@ -132,6 +132,9 @@ ci/run.sh                            # all of it, plus clippy, the release build
   - a peripheral's battery (`scope` Device) is never the battery and never means AC;
   - 24 MiB arguments and deep variants are refused, and memory stays bounded;
   - a flood of slow open reads never starves the safety task, so the watchdog keeps getting its pings;
+  - a stalled system bus (dbus-daemon stopped while a remote name has to be released) never holds the fan guard or the watchdog: the safety task runs on its own thread and never waits on the bus;
+  - a service manager slow to answer at start never holds the fan guard or the watchdog: the unit is `Type=dbus`, so `WatchdogSec` runs from the main name, and the safety task starts with that name, before the start's own bus calls;
+  - a full notify socket (a service manager that stops reading it) drops the ping instead of blocking: the fan guard keeps working and calls are still answered; READY=1 and STOPPING=1 are dropped too, so neither the start nor a SIGTERM stop waits for it;
   - `--dmi-match` is exact, and a test build still refuses the real root.
 
 ### The Bathysphere conformance suite
