@@ -189,11 +189,9 @@ reports 0 errors and 38 warnings, all of medium severity:
   after its version pattern. They never reach a `system.*`, launch-option or toast call.
 - 15 `review.manifest.instruction-admin-command`: the admin cards are the root steps the user runs
   (Bathysphere never does root work, so these are cards by design).
-- 3 `review.manifest.instruction-unpinned`: xess-xmx-linux publishes no checksum (its cards say
-  so), and the oxp3-hw 0.1.0 package's SHA-256 is not known until its release is built, so
-  `hw-install` links the hw-v0.1.0 release page and has the user compare the download's SHA-256
-  with the one testers are sent. Pin the asset URL and its `sha256` in that card once the release
-  is published (a changed card is a consent change).
+- 2 `review.manifest.instruction-unpinned`: xess-xmx-linux publishes no checksum (its cards say
+  so). `hw-install` pins the oxp3-hw 0.1.0 package's asset URL and its `sha256`, and checks the
+  download against it before the install step.
 - `review.manifest.network-when-default`: update checks are on by default, as in the original
   (see Network hosts).
 
