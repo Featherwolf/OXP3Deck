@@ -61,6 +61,34 @@ jobs:
       - name: oxp3-hw checks
         run: ci/run.sh
 
+  bathysphere-plugin:
+    # OXP3 Deck for Bathysphere (bathysphere-plugin/): typecheck, build and the fake-host tests (vm
+    # mode), against a pinned Bathysphere commit. Move the pin when the plugin needs a newer SDK.
+    runs-on: ubuntu-24.04
+    env:
+      BATHYSPHERE_DIR: ${{ github.workspace }}/.bathysphere-checkout
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Featherwolf/Bathysphere
+          ref: f4d20236ce83fd20d527ce8d0b4a053d13a1290d
+          path: .bathysphere-checkout
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build the Bathysphere SDK and fake host
+        working-directory: .bathysphere-checkout
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build -w @bathysphere/sdk -w @bathysphere/fake-host
+      - name: Typecheck, build and test the plugin
+        working-directory: bathysphere-plugin
+        run: |
+          npm run typecheck
+          npm test
+
   hw-conformance:
     # oxp3-hwd's test build against Bathysphere's Hw1 provider conformance suite (tools/hw-conformance) at a pinned
     # commit, in both kernel modes; then hw/ci/run.sh as root, which adds the bus tests under several uids (setpriv)
